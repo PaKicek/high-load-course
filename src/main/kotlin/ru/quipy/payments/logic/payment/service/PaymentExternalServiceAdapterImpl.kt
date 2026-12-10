@@ -11,6 +11,7 @@ import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -52,7 +53,7 @@ class PaymentExternalServiceAdapterImpl(
         private const val RATE_LIMIT_BACKOFF_MAX_MS = 2000L
         private const val RETRY_BACKOFF_MS = 50L
         private const val MAX_TEMPORARY_RETRIES = 1
-        private const val CALL_TIMEOUT_FACTOR = 2.0
+        private const val CALL_TIMEOUT_FACTOR = 2.8
     }
 
     private val serviceName = properties.serviceName
@@ -77,13 +78,16 @@ class PaymentExternalServiceAdapterImpl(
         maxRequestsPerHost = 20_000
     }
 
-    private val retryScheduler = Executors.newScheduledThreadPool(2)
-
+    private val retryScheduler = Executors.newScheduledThreadPool(8)
+    
     private val client = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE))
         .dispatcher(dispatcher)
         .connectTimeout(Duration.ofSeconds(5))
-        .readTimeout(callTimeout)
+        .callTimeout(callTimeout)
+        .readTimeout(Duration.ZERO)
         .writeTimeout(Duration.ofSeconds(10))
+        .retryOnConnectionFailure(false)
         .connectionPool(ConnectionPool(500, 5, TimeUnit.MINUTES))
         .build()
 
@@ -245,7 +249,9 @@ class PaymentExternalServiceAdapterImpl(
                     logger?.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId, attempt=$attempt", e)
                     e.message ?: "Request error"
                 }
-                executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, reason, future)
+                scheduleRetry(RETRY_BACKOFF_MS) {
+                    executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, reason, future)
+                }
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -256,8 +262,10 @@ class PaymentExternalServiceAdapterImpl(
 
                         if (response.code == 408) {
                             timeoutRetryCounter.increment()
-                            logger?.warn("[$accountName] Provider timeout (408) for txId: $transactionId, payment: $paymentId, attempt=$attempt. Will retry (in-place).")
-                            executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, "Provider timeout", future)
+                            logger?.warn("[$accountName] Provider timeout (408) for txId: $transactionId, payment: $paymentId, attempt=$attempt. Will retry.")
+                            scheduleRetry(RETRY_BACKOFF_MS) {
+                                executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, "Provider timeout", future)
+                            }
                             return
                         }
 
@@ -266,7 +274,9 @@ class PaymentExternalServiceAdapterImpl(
                             mapper.readValue(rawBody, ExternalSysResponse::class.java)
                         } catch (e: Exception) {
                             logger?.error("[$accountName] [ERROR] Parse failure for txId: $transactionId, payment: $paymentId, code: ${response.code}, body: $rawBody", e)
-                            executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, e.message ?: "Parse error", future)
+                            scheduleRetry(RETRY_BACKOFF_MS) {
+                                executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, e.message ?: "Parse error", future)
+                            }
                             return
                         }
 
