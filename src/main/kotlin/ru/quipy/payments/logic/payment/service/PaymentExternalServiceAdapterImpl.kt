@@ -79,7 +79,7 @@ class PaymentExternalServiceAdapterImpl(
     }
 
     private val retryScheduler = Executors.newScheduledThreadPool(8)
-    
+
     private val client = OkHttpClient.Builder()
         .protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE))
         .dispatcher(dispatcher)
@@ -177,6 +177,7 @@ class PaymentExternalServiceAdapterImpl(
     override fun performPaymentAsyncFuture(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attempt: Int): CompletableFuture<Boolean> {
         val future = CompletableFuture<Boolean>()
         val transactionId = UUID.randomUUID()
+        incomingPaymentsCounter.increment()
         logger?.warn("[$accountName] Submitting payment request for payment $paymentId (attempt=$attempt)")
         executeAttempt(paymentId, amount, deadline, attempt, transactionId, 0, null, future)
         return future
