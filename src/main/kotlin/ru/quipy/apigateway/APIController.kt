@@ -14,6 +14,7 @@ import ru.quipy.payments.logic.entities.User
 import ru.quipy.orders.repository.OrderRepository
 import ru.quipy.payments.logic.OrderPayer
 import java.util.*
+import java.util.concurrent.RejectedExecutionException
 
 @RestController
 class APIController {
@@ -59,7 +60,16 @@ class APIController {
                 .header("Retry-After", retryAfter.toString())
                 .build()
         }
-        val createdAt = orderPayer.processPayment(orderId, order.price, paymentId, deadline)
+        val createdAt = try {
+            orderPayer.processPayment(orderId, order.price, paymentId, deadline)
+        } catch (_: RejectedExecutionException) {
+            val retryAfter = orderPayer.retryAfterMs(deadline)
+            logger.warn("Payment executor rejected order $orderId, Retry-After=$retryAfter")
+            return ResponseEntity
+                .status(HttpStatus.TOO_MANY_REQUESTS)
+                .header("Retry-After", retryAfter.toString())
+                .build()
+        }
         return ResponseEntity.ok(PaymentSubmissionDto(createdAt, paymentId))
     }
 }

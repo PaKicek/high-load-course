@@ -178,7 +178,7 @@ class PaymentExternalServiceAdapterImpl(
         val future = CompletableFuture<Boolean>()
         val transactionId = UUID.randomUUID()
         incomingPaymentsCounter.increment()
-        logger?.warn("[$accountName] Submitting payment request for payment $paymentId (attempt=$attempt)")
+        logger?.debug("[{}] Submitting payment request for payment {} (attempt={})", accountName, paymentId, attempt)
         executeAttempt(paymentId, amount, deadline, attempt, transactionId, 0, null, future)
         return future
     }
@@ -202,10 +202,10 @@ class PaymentExternalServiceAdapterImpl(
         if (remaining <= 0) {
             val reason = lastReason ?: "Deadline exceeded"
             logger?.warn("[$accountName] Deadline exceeded for payment $paymentId (attempt=$attempt), reason=$reason")
+            future.complete(true)
             paymentESService.update(paymentId) {
                 it.logProcessing(false, now(), transactionId, reason = reason)
             }
-            future.complete(true)
             return
         }
 
@@ -244,10 +244,10 @@ class PaymentExternalServiceAdapterImpl(
                 parallelWindow.release()
                 val reason = if (e is SocketTimeoutException) {
                     timeoutRetryCounter.increment()
-                    logger?.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId, attempt=$attempt", e)
+                    logger?.warn("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId, attempt=$attempt")
                     "Request timeout"
                 } else {
-                    logger?.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId, attempt=$attempt", e)
+                    logger?.warn("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId, attempt=$attempt, error: ${e.message}")
                     e.message ?: "Request error"
                 }
                 scheduleRetry(RETRY_BACKOFF_MS) {
@@ -274,7 +274,7 @@ class PaymentExternalServiceAdapterImpl(
                         val body = try {
                             mapper.readValue(rawBody, ExternalSysResponse::class.java)
                         } catch (e: Exception) {
-                            logger?.error("[$accountName] [ERROR] Parse failure for txId: $transactionId, payment: $paymentId, code: ${response.code}, body: $rawBody", e)
+                            logger?.warn("[$accountName] Parse failure for txId: $transactionId, payment: $paymentId, code: ${response.code}, body: $rawBody, error: ${e.message}")
                             scheduleRetry(RETRY_BACKOFF_MS) {
                                 executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, e.message ?: "Parse error", future)
                             }
@@ -283,11 +283,18 @@ class PaymentExternalServiceAdapterImpl(
 
                         if (body.result) {
                             succeededPaymentsCounter.increment()
-                            logger?.info("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: true, attempt=$attempt, message: ${body.message}")
+                            logger?.debug(
+                                "[{}] Payment processed for txId: {}, payment: {}, succeeded: true, attempt={}, message: {}",
+                                accountName,
+                                transactionId,
+                                paymentId,
+                                attempt,
+                                body.message
+                            )
+                            future.complete(true)
                             paymentESService.update(paymentId) {
                                 it.logProcessing(true, now(), transactionId, reason = body.message)
                             }
-                            future.complete(true)
                             return
                         }
 
@@ -313,22 +320,22 @@ class PaymentExternalServiceAdapterImpl(
                                     return
                                 }
                                 logger?.warn("[$accountName] Temporary error from provider for txId: $transactionId, payment: $paymentId, message: $msg. Retries exhausted (attempt=$attempt). Final fail.")
+                                future.complete(true)
                                 paymentESService.update(paymentId) {
                                     it.logProcessing(false, now(), transactionId, reason = msg)
                                 }
-                                future.complete(true)
                             }
                             else -> {
                                 logger?.warn("[$accountName] Payment returned false (non-retryable) for txId: $transactionId, payment: $paymentId, message: $msg")
+                                future.complete(true)
                                 paymentESService.update(paymentId) {
                                     it.logProcessing(false, now(), transactionId, reason = msg)
                                 }
-                                future.complete(true)
                             }
                         }
                     }
                 } catch (e: Exception) {
-                    logger?.error("[$accountName] Unexpected error in onResponse for txId: $transactionId, payment: $paymentId", e)
+                    logger?.warn("[$accountName] Unexpected error in onResponse for txId: $transactionId, payment: $paymentId, error: ${e.message}")
                     future.complete(true)
                 }
             }

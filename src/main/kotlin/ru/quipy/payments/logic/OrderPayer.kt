@@ -5,7 +5,6 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.common.utils.ratelimiter.RateLimiter
 import ru.quipy.common.utils.ratelimiter.implementation.LeakingBucketRateLimiter
@@ -50,7 +49,7 @@ class OrderPayer {
         TimeUnit.SECONDS,
         SynchronousQueue(),
         NamedThreadFactory("payment-submission-executor"),
-        CallerBlockingRejectedExecutionHandler()
+        ThreadPoolExecutor.AbortPolicy()
     )
 
     private val inFlightCount = AtomicInteger(0)
@@ -188,7 +187,7 @@ class OrderPayer {
                         return@whenComplete
                     }
 
-                    logger.info("Payment {} scheduling retry (attempt={} -> {})", paymentId, attempt, attempt + 1)
+                    logger.debug("Payment {} scheduling retry (attempt={} -> {})", paymentId, attempt, attempt + 1)
                     try {
                         paymentExecutor.submit {
                             runPaymentAttempt(paymentId, orderId, amount, createdAt, deadline, attempt + 1)
