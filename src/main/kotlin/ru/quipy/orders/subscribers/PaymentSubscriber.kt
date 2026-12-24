@@ -33,18 +33,20 @@ class PaymentSubscriber {
             retryConf = RetryConf(1, RetryFailedStrategy.SKIP_EVENT)
         ) {
             `when`(PaymentProcessedEvent::class) { event ->
-                appExecutor.submit {
-                    logger.trace(
-                        "Payment results. OrderId {}, succeeded: {}, txId: {}, reason: {}, duration: {}, spent in queue: {}",
-                        event.orderId,
-                        event.success,
-                        event.transactionId,
-                        event.reason,
-                        Duration.ofMillis(
-                            event.createdAt - event.submittedAt
-                        ).toSeconds(),
-                        event.spentInQueueDuration.toSeconds()
-                    )
+                if (logger.isTraceEnabled) {
+                    appExecutor.submit {
+                        logger.trace(
+                            "Payment results. OrderId {}, succeeded: {}, txId: {}, reason: {}, duration: {}, spent in queue: {}",
+                            event.orderId,
+                            event.success,
+                            event.transactionId,
+                            event.reason,
+                            Duration.ofMillis(
+                                event.createdAt - event.submittedAt
+                            ).toSeconds(),
+                            event.spentInQueueDuration.toSeconds()
+                        )
+                    }
                 }
             }
         }

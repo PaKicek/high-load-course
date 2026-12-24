@@ -10,5 +10,5 @@ FROM eclipse-temurin:17-alpine-3.22
 
 COPY --from=build /app/target/*.jar /high-load-course.jar
 
-CMD ["java", "-jar", "/high-load-course.jar"]
+CMD ["java", "-XX:MaxRAMPercentage=75", "-jar", "/high-load-course.jar"]
 
