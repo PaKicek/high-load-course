@@ -53,6 +53,7 @@ class PaymentExternalServiceAdapterImpl(
         private const val RATE_LIMIT_BACKOFF_MAX_MS = 2000L
         private const val RETRY_BACKOFF_MS = 50L
         private const val MAX_TEMPORARY_RETRIES = 1
+        private const val MAX_TIMEOUT_RETRIES = 2
         private const val CALL_TIMEOUT_FACTOR = 10.0
     }
 
@@ -226,8 +227,8 @@ class PaymentExternalServiceAdapterImpl(
             return
         }
         rateWaitCounter.increment()
-        if (!rateLimiter.tickBlocking(waitBudget)) {
-            logger?.warn("[$accountName] Rate limit wait timeout for payment $paymentId (attempt=$attempt), will retry")
+        if (!rateLimiter.tick()) {
+            logger?.warn("[$accountName] Rate limiter saturated for payment $paymentId (attempt=$attempt), will retry")
             rateTimeoutCounter.increment()
             parallelWindow.release()
             scheduleRetry(RETRY_BACKOFF_MS) {
@@ -250,8 +251,16 @@ class PaymentExternalServiceAdapterImpl(
                     logger?.warn("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId, attempt=$attempt, error: ${e.message}")
                     e.message ?: "Request error"
                 }
+                if (attempt >= MAX_TIMEOUT_RETRIES) {
+                    logger?.warn("[$accountName] Timeout/IO retries exhausted for payment $paymentId (attempt=$attempt), giving up fast")
+                    future.complete(true)
+                    paymentESService.update(paymentId) {
+                        it.logProcessing(false, now(), transactionId, reason = reason)
+                    }
+                    return
+                }
                 scheduleRetry(RETRY_BACKOFF_MS) {
-                    executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, reason, future)
+                    executeAttempt(paymentId, amount, deadline, attempt + 1, transactionId, rateLimitAttempts, reason, future)
                 }
             }
 
@@ -264,8 +273,16 @@ class PaymentExternalServiceAdapterImpl(
                         if (response.code == 408) {
                             timeoutRetryCounter.increment()
                             logger?.warn("[$accountName] Provider timeout (408) for txId: $transactionId, payment: $paymentId, attempt=$attempt. Will retry.")
+                            if (attempt >= MAX_TIMEOUT_RETRIES) {
+                                logger?.warn("[$accountName] Timeout retries exhausted (408) for payment $paymentId, giving up fast")
+                                future.complete(true)
+                                paymentESService.update(paymentId) {
+                                    it.logProcessing(false, now(), transactionId, reason = "Provider timeout")
+                                }
+                                return
+                            }
                             scheduleRetry(RETRY_BACKOFF_MS) {
-                                executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, "Provider timeout", future)
+                                executeAttempt(paymentId, amount, deadline, attempt + 1, transactionId, rateLimitAttempts, "Provider timeout", future)
                             }
                             return
                         }
