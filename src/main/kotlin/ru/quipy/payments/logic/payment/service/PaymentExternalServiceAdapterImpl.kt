@@ -53,7 +53,7 @@ class PaymentExternalServiceAdapterImpl(
         private const val RATE_LIMIT_BACKOFF_MAX_MS = 2000L
         private const val RETRY_BACKOFF_MS = 50L
         private const val MAX_TEMPORARY_RETRIES = 1
-        private const val CALL_TIMEOUT_FACTOR = 2.8
+        private const val CALL_TIMEOUT_FACTOR = 10.0
     }
 
     private val serviceName = properties.serviceName
