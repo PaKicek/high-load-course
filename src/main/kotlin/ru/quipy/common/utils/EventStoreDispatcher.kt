@@ -13,8 +13,8 @@ class EventStoreDispatcher {
     companion object {
         val logger = LoggerFactory.getLogger(EventStoreDispatcher::class.java)
 
-        private const val ES_EXECUTOR_THREADS = 24
-        private const val ES_QUEUE_CAPACITY = 2048
+        private const val ES_EXECUTOR_THREADS = 48
+        private const val ES_QUEUE_CAPACITY = 4096
         private const val MAX_MISSING_AGGREGATE_ATTEMPTS = 25
         private const val MISSING_AGGREGATE_RETRY_DELAY_MS = 20L
     }
