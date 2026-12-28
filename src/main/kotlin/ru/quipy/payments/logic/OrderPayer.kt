@@ -170,7 +170,7 @@ class OrderPayer {
 
             if (System.currentTimeMillis() >= deadline) {
                 logger.warn("Payment {} deadline exceeded before attempt={}", paymentId, attempt)
-                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                eventStoreDispatcher.submitBestEffort {
                     paymentESService.update(paymentId) {
                         it.logProcessing(false, System.currentTimeMillis(), null, reason = "Deadline exceeded")
                     }
@@ -193,7 +193,7 @@ class OrderPayer {
 
                     if (attempt >= MAX_TEMPORARY_ATTEMPTS) {
                         logger.warn("Payment {} temporary retries exhausted (attempt={})", paymentId, attempt)
-                        eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                        eventStoreDispatcher.submitBestEffort {
                             paymentESService.update(paymentId) {
                                 it.logProcessing(false, System.currentTimeMillis(), null, reason = "Temporary error retries exhausted")
                             }
@@ -209,7 +209,7 @@ class OrderPayer {
                         }
                     } catch (e: Exception) {
                         logger.error("Failed to schedule retry for payment $paymentId", e)
-                        eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                        eventStoreDispatcher.submitBestEffort {
                             paymentESService.update(paymentId) {
                                 it.logProcessing(false, System.currentTimeMillis(), null, reason = "Retry scheduling failed: ${e.message}")
                             }
@@ -219,7 +219,7 @@ class OrderPayer {
                 }
         } catch (e: Exception) {
             logger.error("Payment {} attempt={} failed with exception", paymentId, attempt, e)
-            eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+            eventStoreDispatcher.submitBestEffort {
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, System.currentTimeMillis(), null, reason = e.message ?: "Unknown error")
                 }
