@@ -114,7 +114,8 @@ class OrderPayer {
     }
 
     private fun queueCapacity(throughputPerMs: Double, avgProcessingMs: Long, remainingMs: Long): Long {
-        val waitBudgetMs = (remainingMs - avgProcessingMs).coerceAtLeast(0L)
+        val naturalBudget = remainingMs - avgProcessingMs
+        val waitBudgetMs = if (naturalBudget >= 0) naturalBudget else remainingMs
         return (throughputPerMs * waitBudgetMs * CAPACITY_SAFETY_FACTOR).toLong()
     }
 

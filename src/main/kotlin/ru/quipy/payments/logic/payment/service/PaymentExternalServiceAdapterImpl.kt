@@ -16,8 +16,11 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.util.Collections
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.EventStoreDispatcher
@@ -57,6 +60,9 @@ class PaymentExternalServiceAdapterImpl(
         private const val MAX_TEMPORARY_RETRIES = 1
         private const val MAX_TIMEOUT_RETRIES = 2
         private const val CALL_TIMEOUT_FACTOR = 10.0
+        private const val HEDGE_TOTAL_CALLS = 3
+        private val HEDGE_WAIT = Duration.ZERO
+        private const val WATCHDOG_GRACE_MS = 100L
     }
 
     private val serviceName = properties.serviceName
@@ -220,12 +226,6 @@ class PaymentExternalServiceAdapterImpl(
         }
 
         val waitBudget = Duration.ofMillis(remaining)
-        val providerTimeout = minOf(callTimeout, waitBudget)
-        val request = Request.Builder().run {
-            url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$providerTimeout")
-            post(emptyBody)
-        }.build()
-
         parallelWaitCounter.increment()
         if (!parallelWindow.tryAcquire(waitBudget)) {
             logger?.warn("[$accountName] Parallel limit wait timeout for payment $paymentId (attempt=$attempt), will retry")
@@ -245,137 +245,295 @@ class PaymentExternalServiceAdapterImpl(
             }
             return
         }
-
-        val callStartNanos = System.nanoTime()
-        outgoingRequestsCounter.increment()
-        client.newCall(request).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                providerCallTimer.record(System.nanoTime() - callStartNanos, TimeUnit.NANOSECONDS)
+        var lanesAdmitted = 1
+        repeat(HEDGE_TOTAL_CALLS - 1) {
+            parallelWaitCounter.increment()
+            if (!parallelWindow.tryAcquire(HEDGE_WAIT)) {
+                parallelTimeoutCounter.increment()
+                return@repeat
+            }
+            rateWaitCounter.increment()
+            if (!rateLimiter.tick()) {
+                rateTimeoutCounter.increment()
                 parallelWindow.release()
-                val reason = if (e is SocketTimeoutException) {
-                    timeoutRetryCounter.increment()
-                    logger?.warn("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId, attempt=$attempt")
-                    "Request timeout"
-                } else {
-                    logger?.warn("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId, attempt=$attempt, error: ${e.message}")
-                    e.message ?: "Request error"
+                return@repeat
+            }
+            lanesAdmitted++
+        }
+
+        val race = HedgeRace(
+            paymentId = paymentId,
+            amount = amount,
+            deadline = deadline,
+            attempt = attempt,
+            transactionId = transactionId,
+            rateLimitAttempts = rateLimitAttempts,
+            lastReason = lastReason,
+            future = future,
+            laneCount = lanesAdmitted,
+        )
+
+        fun buildLaneRequest(): Request {
+            val laneRemaining = deadline - now()
+            val laneTimeout = minOf(callTimeout, Duration.ofMillis(laneRemaining.coerceAtLeast(1)))
+            return Request.Builder().run {
+                url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$laneTimeout")
+                header("x-idempotency-key", transactionId.toString())
+                post(emptyBody)
+            }.build()
+        }
+
+        fun fireLane() {
+            if (race.isSettled()) {
+                parallelWindow.release()
+                race.laneSkipped()
+                return
+            }
+            val laneRemaining = deadline - now()
+            if (laneRemaining <= 0) {
+                parallelWindow.release()
+                race.laneSkipped()
+                return
+            }
+            val laneRequest = buildLaneRequest()
+            val callStartNanos = System.nanoTime()
+            outgoingRequestsCounter.increment()
+            val call = client.newCall(laneRequest)
+            race.registerCall(call)
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    providerCallTimer.record(System.nanoTime() - callStartNanos, TimeUnit.NANOSECONDS)
+                    parallelWindow.release()
+                    race.laneFailed(call, e)
                 }
-                if (attempt >= MAX_TIMEOUT_RETRIES) {
-                    logger?.warn("[$accountName] Timeout/IO retries exhausted for payment $paymentId (attempt=$attempt), giving up fast")
+
+                override fun onResponse(call: Call, response: Response) {
+                    providerCallTimer.record(System.nanoTime() - callStartNanos, TimeUnit.NANOSECONDS)
+                    parallelWindow.release()
+                    try {
+                        response.use {
+                            race.laneResponded(call, response)
+                        }
+                    } catch (e: Exception) {
+                        logger?.warn("[$accountName] Unexpected error in onResponse for txId: $transactionId, payment: $paymentId, error: ${e.message}")
+                        race.laneExploded(call)
+                    }
+                }
+            })
+        }
+
+        repeat(lanesAdmitted) {
+            fireLane()
+        }
+
+        val watchdogDelayMs = (deadline - now()) + WATCHDOG_GRACE_MS
+        if (watchdogDelayMs <= 0L) {
+            race.watchdogDeadline()
+        } else {
+            retryScheduler.schedule({ race.watchdogDeadline() }, watchdogDelayMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private inner class HedgeRace(
+        private val paymentId: UUID,
+        private val amount: Int,
+        private val deadline: Long,
+        private val attempt: Int,
+        private val transactionId: UUID,
+        private val rateLimitAttempts: Int,
+        private val lastReason: String?,
+        private val future: CompletableFuture<Boolean>,
+        laneCount: Int,
+    ) {
+        private val lanesRemaining = AtomicInteger(laneCount)
+        private val settled = AtomicBoolean(false)
+        private val calls = Collections.synchronizedList(mutableListOf<Call>())
+        private val falseBodies = Collections.synchronizedList(mutableListOf<ExternalSysResponse>())
+        private val watchdogFired = AtomicBoolean(false)
+
+        private fun isRateLimitMsg(msg: String) = msg.contains("Rate limit", ignoreCase = true)
+        private fun isTemporaryMsg(msg: String) = msg.contains("Temporary error", ignoreCase = true)
+
+        fun registerCall(call: Call) {
+            calls.add(call)
+        }
+
+        fun isSettled(): Boolean = settled.get()
+
+        fun laneSkipped() {
+            lanesRemaining.decrementAndGet()
+            maybeSettle()
+        }
+
+        private fun cancelLosers(except: Call?) {
+            synchronized(calls) {
+                for (c in calls) {
+                    if (c !== except) {
+                        try {
+                            c.cancel()
+                        } catch (_: Exception) {
+
+                        }
+                    }
+                }
+                calls.clear()
+            }
+        }
+
+        fun laneFailed(call: Call, e: IOException) {
+            calls.remove(call)
+            if (e is SocketTimeoutException) {
+                timeoutRetryCounter.increment()
+            }
+            if (settled.get()) {
+                lanesRemaining.decrementAndGet()
+                return
+            }
+            if (e.message == "Canceled") {
+                lanesRemaining.decrementAndGet()
+                return
+            }
+            if (e is SocketTimeoutException) {
+                logger?.warn("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId, attempt=$attempt")
+            } else {
+                logger?.warn("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId, attempt=$attempt, error: ${e.message}")
+            }
+            lanesRemaining.decrementAndGet()
+            maybeSettle()
+        }
+
+        fun laneExploded(call: Call) {
+            calls.remove(call)
+            lanesRemaining.decrementAndGet()
+            maybeSettle()
+        }
+
+        fun laneResponded(call: Call, response: Response) {
+            calls.remove(call)
+            if (settled.get()) {
+                lanesRemaining.decrementAndGet()
+                return
+            }
+
+            if (response.code == 408) {
+                timeoutRetryCounter.increment()
+                logger?.warn("[$accountName] Provider timeout (408) for txId: $transactionId, payment: $paymentId, attempt=$attempt.")
+                lanesRemaining.decrementAndGet()
+                maybeSettle()
+                return
+            }
+
+            val rawBody = response.body?.string()
+            val body = try {
+                mapper.readValue(rawBody, ExternalSysResponse::class.java)
+            } catch (e: Exception) {
+                logger?.warn("[$accountName] Parse failure for txId: $transactionId, payment: $paymentId, code: ${response.code}, body: $rawBody, error: ${e.message}")
+                lanesRemaining.decrementAndGet()
+                maybeSettle()
+                return
+            }
+
+            if (body.result) {
+                if (settled.compareAndSet(false, true)) {
+                    succeededPaymentsCounter.increment()
+                    logger?.debug(
+                        "[{}] Payment processed for txId: {}, payment: {}, succeeded: true, attempt={}, message: {}",
+                        accountName, transactionId, paymentId, attempt, body.message
+                    )
+                    cancelLosers(except = call)
                     future.complete(true)
                     eventStoreDispatcher.submitWithRetryOnMissingAggregate {
                         paymentESService.update(paymentId) {
-                            it.logProcessing(false, now(), transactionId, reason = reason)
+                            it.logProcessing(true, now(), transactionId, reason = body.message)
                         }
                     }
-                    return
                 }
-                scheduleRetry(RETRY_BACKOFF_MS) {
-                    executeAttempt(paymentId, amount, deadline, attempt + 1, transactionId, rateLimitAttempts, reason, future)
-                }
+                lanesRemaining.decrementAndGet()
+                return
             }
 
-            override fun onResponse(call: Call, response: Response) {
-                try {
-                    response.use {
-                        providerCallTimer.record(System.nanoTime() - callStartNanos, TimeUnit.NANOSECONDS)
-                        parallelWindow.release()
+            falseBodies.add(body)
+            lanesRemaining.decrementAndGet()
+            maybeSettle()
+        }
 
-                        if (response.code == 408) {
-                            timeoutRetryCounter.increment()
-                            logger?.warn("[$accountName] Provider timeout (408) for txId: $transactionId, payment: $paymentId, attempt=$attempt. Will retry.")
-                            if (attempt >= MAX_TIMEOUT_RETRIES) {
-                                logger?.warn("[$accountName] Timeout retries exhausted (408) for payment $paymentId, giving up fast")
-                                future.complete(true)
-                                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
-                                    paymentESService.update(paymentId) {
-                                        it.logProcessing(false, now(), transactionId, reason = "Provider timeout")
-                                    }
-                                }
-                                return
-                            }
-                            scheduleRetry(RETRY_BACKOFF_MS) {
-                                executeAttempt(paymentId, amount, deadline, attempt + 1, transactionId, rateLimitAttempts, "Provider timeout", future)
-                            }
-                            return
-                        }
+        fun watchdogDeadline() {
+            watchdogFired.set(true)
+            if (!settled.compareAndSet(false, true)) {
+                cancelLosers(except = null)
+                return
+            }
+            logger?.warn("[$accountName] Watchdog fired for txId: $transactionId, payment: $paymentId (attempt=$attempt), deadline exceeded")
+            cancelLosers(except = null)
+            future.complete(true)
+            eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                paymentESService.update(paymentId) {
+                    it.logProcessing(false, now(), transactionId, reason = "Watchdog deadline exceeded")
+                }
+            }
+        }
 
-                        val rawBody = response.body?.string()
-                        val body = try {
-                            mapper.readValue(rawBody, ExternalSysResponse::class.java)
-                        } catch (e: Exception) {
-                            logger?.warn("[$accountName] Parse failure for txId: $transactionId, payment: $paymentId, code: ${response.code}, body: $rawBody, error: ${e.message}")
-                            scheduleRetry(RETRY_BACKOFF_MS) {
-                                executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, e.message ?: "Parse error", future)
-                            }
-                            return
-                        }
+        private fun maybeSettle() {
+            if (lanesRemaining.get() != 0) return
+            if (!settled.compareAndSet(false, true)) return
 
-                        if (body.result) {
-                            succeededPaymentsCounter.increment()
-                            logger?.debug(
-                                "[{}] Payment processed for txId: {}, payment: {}, succeeded: true, attempt={}, message: {}",
-                                accountName,
-                                transactionId,
-                                paymentId,
-                                attempt,
-                                body.message
-                            )
-                            future.complete(true)
-                            eventStoreDispatcher.submitWithRetryOnMissingAggregate {
-                                paymentESService.update(paymentId) {
-                                    it.logProcessing(true, now(), transactionId, reason = body.message)
-                                }
-                            }
-                            return
-                        }
+            val temporary = falseBodies.firstOrNull { isTemporaryMsg(it.message ?: "") }
+            val rateLimited = falseBodies.firstOrNull { isRateLimitMsg(it.message ?: "") }
 
-                        val msg = body.message ?: ""
-                        val isRateLimit = msg.contains("Rate limit", ignoreCase = true)
-                        val isTemporary = msg.contains("Temporary error", ignoreCase = true)
-                        when {
-                            isRateLimit -> {
-                                val backoffMs = minOf(
-                                    RATE_LIMIT_BACKOFF_BASE_MS * (1L shl rateLimitAttempts.coerceAtMost(3)),
-                                    RATE_LIMIT_BACKOFF_MAX_MS,
-                                )
-                                logger?.warn("[$accountName] Rate limit from provider for txId: $transactionId, payment: $paymentId, message: $msg. Will retry after backoff ${backoffMs}ms (in-place).")
-                                scheduleRetry(backoffMs) {
-                                    executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts + 1, body.message, future)
-                                }
-                            }
-                            isTemporary -> {
-                                if (attempt < MAX_TEMPORARY_RETRIES) {
-                                    temporaryRetryCounter.increment()
-                                    logger?.warn("[$accountName] Temporary error from provider for txId: $transactionId, payment: $paymentId, message: $msg. Scheduling retry (attempt=${attempt + 1}).")
-                                    future.complete(false)
-                                    return
-                                }
-                                logger?.warn("[$accountName] Temporary error from provider for txId: $transactionId, payment: $paymentId, message: $msg. Retries exhausted (attempt=$attempt). Final fail.")
-                                future.complete(true)
-                                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
-                                    paymentESService.update(paymentId) {
-                                        it.logProcessing(false, now(), transactionId, reason = msg)
-                                    }
-                                }
-                            }
-                            else -> {
-                                logger?.warn("[$accountName] Payment returned false (non-retryable) for txId: $transactionId, payment: $paymentId, message: $msg")
-                                future.complete(true)
-                                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
-                                    paymentESService.update(paymentId) {
-                                        it.logProcessing(false, now(), transactionId, reason = msg)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    logger?.warn("[$accountName] Unexpected error in onResponse for txId: $transactionId, payment: $paymentId, error: ${e.message}")
+            when {
+                temporary != null && attempt >= MAX_TEMPORARY_RETRIES -> {
+                    logger?.warn("[$accountName] Temporary error from provider for txId: $transactionId, payment: $paymentId, message: ${temporary.message}. Retries exhausted (attempt=$attempt). Final fail.")
                     future.complete(true)
+                    eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                        paymentESService.update(paymentId) {
+                            it.logProcessing(false, now(), transactionId, reason = temporary.message)
+                        }
+                    }
+                }
+                temporary != null -> {
+                    temporaryRetryCounter.increment()
+                    logger?.warn("[$accountName] Temporary error from provider for txId: $transactionId, payment: $paymentId, message: ${temporary.message}. Scheduling retry (attempt=${attempt + 1}).")
+                    future.complete(false)
+                }
+                rateLimited != null -> {
+                    val backoffMs = minOf(
+                        RATE_LIMIT_BACKOFF_BASE_MS * (1L shl rateLimitAttempts.coerceAtMost(3)),
+                        RATE_LIMIT_BACKOFF_MAX_MS,
+                    )
+                    logger?.warn("[$accountName] Rate limit from provider for txId: $transactionId, payment: $paymentId, message: ${rateLimited.message}. Will retry after backoff ${backoffMs}ms (in-place).")
+                    scheduleRetry(backoffMs) {
+                        executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts + 1, rateLimited.message, future)
+                    }
+                }
+                falseBodies.isNotEmpty() -> {
+                    val other = falseBodies.first()
+                    logger?.warn("[$accountName] Payment returned false (non-retryable) for txId: $transactionId, payment: $paymentId, message: ${other.message}")
+                    future.complete(true)
+                    eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                        paymentESService.update(paymentId) {
+                            it.logProcessing(false, now(), transactionId, reason = other.message)
+                        }
+                    }
+                }
+                else -> {
+                    val reason = lastReason ?: "Request timeout"
+                    if (attempt >= MAX_TIMEOUT_RETRIES) {
+                        logger?.warn("[$accountName] Timeout/IO retries exhausted for payment $paymentId (attempt=$attempt), giving up fast")
+                        future.complete(true)
+                        eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                            paymentESService.update(paymentId) {
+                                it.logProcessing(false, now(), transactionId, reason = reason)
+                            }
+                        }
+                        return
+                    }
+                    logger?.warn("[$accountName] All hedge lanes failed for txId: $transactionId, payment: $paymentId (attempt=$attempt). Retrying (attempt=${attempt + 1}).")
+                    scheduleRetry(RETRY_BACKOFF_MS) {
+                        executeAttempt(paymentId, amount, deadline, attempt + 1, transactionId, rateLimitAttempts, reason, future)
+                    }
                 }
             }
-        })
+        }
     }
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attempt: Int): Boolean {
