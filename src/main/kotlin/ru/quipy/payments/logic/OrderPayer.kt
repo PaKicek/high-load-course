@@ -231,4 +231,8 @@ class OrderPayer {
     private fun releaseSlot() {
         inFlightCount.decrementAndGet()
     }
+
+    fun releaseReservedSlot() {
+        releaseSlot()
+    }
 }
