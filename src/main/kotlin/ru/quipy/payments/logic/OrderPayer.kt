@@ -5,6 +5,7 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
+import ru.quipy.common.utils.EventStoreDispatcher
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.common.utils.ratelimiter.RateLimiter
 import ru.quipy.common.utils.ratelimiter.implementation.LeakingBucketRateLimiter
@@ -13,7 +14,8 @@ import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.payment.service.PaymentService
 import java.time.Duration
 import java.util.*
-import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -28,6 +30,7 @@ class OrderPayer {
         private const val MAX_RETRY_AFTER_MS = 1000L
         private const val PAYMENT_CORE_EXECUTOR_THREADS = 256
         private const val PAYMENT_MAX_EXECUTOR_THREADS = 2048
+        private const val PAYMENT_QUEUE_CAPACITY = 1600
         private const val PAYMENT_EXECUTOR_KEEP_ALIVE_SECONDS = 60L
 
         private const val INGRESS_BUCKET_SECONDS = 60
@@ -42,12 +45,15 @@ class OrderPayer {
     @Autowired
     private lateinit var paymentService: PaymentService
 
+    @Autowired
+    private lateinit var eventStoreDispatcher: EventStoreDispatcher
+
     private val paymentExecutor = ThreadPoolExecutor(
         PAYMENT_CORE_EXECUTOR_THREADS,
         PAYMENT_MAX_EXECUTOR_THREADS,
         PAYMENT_EXECUTOR_KEEP_ALIVE_SECONDS,
         TimeUnit.SECONDS,
-        SynchronousQueue(),
+        LinkedBlockingQueue(PAYMENT_QUEUE_CAPACITY),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     )
@@ -134,6 +140,9 @@ class OrderPayer {
             paymentExecutor.submit {
                 runPaymentAttempt(paymentId, orderId, amount, createdAt, deadline, attempt = 0)
             }
+        } catch (e: RejectedExecutionException) {
+            inFlightCount.decrementAndGet()
+            throw PaymentQueueFullException("Payment processing queue is full", e)
         } catch (e: Exception) {
             inFlightCount.decrementAndGet()
             throw e
@@ -151,16 +160,20 @@ class OrderPayer {
     ) {
         try {
             if (attempt == 0) {
-                val createdEvent = paymentESService.create {
-                    it.create(paymentId, orderId, amount)
+                eventStoreDispatcher.submit {
+                    val createdEvent = paymentESService.create {
+                        it.create(paymentId, orderId, amount)
+                    }
+                    logger.trace("Payment {} for order {} created.", createdEvent.paymentId, orderId)
                 }
-                logger.trace("Payment {} for order {} created.", createdEvent.paymentId, orderId)
             }
 
             if (System.currentTimeMillis() >= deadline) {
                 logger.warn("Payment {} deadline exceeded before attempt={}", paymentId, attempt)
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, System.currentTimeMillis(), null, reason = "Deadline exceeded")
+                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                    paymentESService.update(paymentId) {
+                        it.logProcessing(false, System.currentTimeMillis(), null, reason = "Deadline exceeded")
+                    }
                 }
                 releaseSlot()
                 return
@@ -180,8 +193,10 @@ class OrderPayer {
 
                     if (attempt >= MAX_TEMPORARY_ATTEMPTS) {
                         logger.warn("Payment {} temporary retries exhausted (attempt={})", paymentId, attempt)
-                        paymentESService.update(paymentId) {
-                            it.logProcessing(false, System.currentTimeMillis(), null, reason = "Temporary error retries exhausted")
+                        eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                            paymentESService.update(paymentId) {
+                                it.logProcessing(false, System.currentTimeMillis(), null, reason = "Temporary error retries exhausted")
+                            }
                         }
                         releaseSlot()
                         return@whenComplete
@@ -194,15 +209,17 @@ class OrderPayer {
                         }
                     } catch (e: Exception) {
                         logger.error("Failed to schedule retry for payment $paymentId", e)
-                        paymentESService.update(paymentId) {
-                            it.logProcessing(false, System.currentTimeMillis(), null, reason = "Retry scheduling failed: ${e.message}")
+                        eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                            paymentESService.update(paymentId) {
+                                it.logProcessing(false, System.currentTimeMillis(), null, reason = "Retry scheduling failed: ${e.message}")
+                            }
                         }
                         releaseSlot()
                     }
                 }
         } catch (e: Exception) {
             logger.error("Payment {} attempt={} failed with exception", paymentId, attempt, e)
-            runCatching {
+            eventStoreDispatcher.submitWithRetryOnMissingAggregate {
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, System.currentTimeMillis(), null, reason = e.message ?: "Unknown error")
                 }
