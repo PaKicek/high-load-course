@@ -5,7 +5,6 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.EventStoreDispatcher
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.common.utils.ratelimiter.RateLimiter
 import ru.quipy.common.utils.ratelimiter.implementation.LeakingBucketRateLimiter
@@ -44,9 +43,6 @@ class OrderPayer {
 
     @Autowired
     private lateinit var paymentService: PaymentService
-
-    @Autowired
-    private lateinit var eventStoreDispatcher: EventStoreDispatcher
 
     private val paymentExecutor = ThreadPoolExecutor(
         PAYMENT_CORE_EXECUTOR_THREADS,
@@ -150,6 +146,14 @@ class OrderPayer {
         return createdAt
     }
 
+    private fun esWrite(description: String, block: () -> Any?) {
+        try {
+            block()
+        } catch (e: Exception) {
+            logger.warn("Event-store write failed ($description): ${e.message}")
+        }
+    }
+
     private fun runPaymentAttempt(
         paymentId: UUID,
         orderId: UUID,
@@ -160,7 +164,7 @@ class OrderPayer {
     ) {
         try {
             if (attempt == 0) {
-                eventStoreDispatcher.submit {
+                esWrite("create payment $paymentId") {
                     val createdEvent = paymentESService.create {
                         it.create(paymentId, orderId, amount)
                     }
@@ -170,7 +174,7 @@ class OrderPayer {
 
             if (System.currentTimeMillis() >= deadline) {
                 logger.warn("Payment {} deadline exceeded before attempt={}", paymentId, attempt)
-                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                esWrite("log processing (deadline exceeded) for $paymentId") {
                     paymentESService.update(paymentId) {
                         it.logProcessing(false, System.currentTimeMillis(), null, reason = "Deadline exceeded")
                     }
@@ -193,7 +197,7 @@ class OrderPayer {
 
                     if (attempt >= MAX_TEMPORARY_ATTEMPTS) {
                         logger.warn("Payment {} temporary retries exhausted (attempt={})", paymentId, attempt)
-                        eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                        esWrite("log processing (temporary retries exhausted) for $paymentId") {
                             paymentESService.update(paymentId) {
                                 it.logProcessing(false, System.currentTimeMillis(), null, reason = "Temporary error retries exhausted")
                             }
@@ -209,7 +213,7 @@ class OrderPayer {
                         }
                     } catch (e: Exception) {
                         logger.error("Failed to schedule retry for payment $paymentId", e)
-                        eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                        esWrite("log processing (retry scheduling failed) for $paymentId") {
                             paymentESService.update(paymentId) {
                                 it.logProcessing(false, System.currentTimeMillis(), null, reason = "Retry scheduling failed: ${e.message}")
                             }
@@ -219,7 +223,7 @@ class OrderPayer {
                 }
         } catch (e: Exception) {
             logger.error("Payment {} attempt={} failed with exception", paymentId, attempt, e)
-            eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+            esWrite("log processing (exception) for $paymentId") {
                 paymentESService.update(paymentId) {
                     it.logProcessing(false, System.currentTimeMillis(), null, reason = e.message ?: "Unknown error")
                 }

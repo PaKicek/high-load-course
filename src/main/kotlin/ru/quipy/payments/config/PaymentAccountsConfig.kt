@@ -8,7 +8,6 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
-import ru.quipy.common.utils.EventStoreDispatcher
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.logic.*
@@ -43,9 +42,6 @@ class PaymentAccountsConfig {
     @Autowired
     lateinit var meterRegistry: MeterRegistry
 
-    @Autowired
-    lateinit var eventStoreDispatcher: EventStoreDispatcher
-
     @Bean
     fun accountAdapters(paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>): List<PaymentExternalServiceAdapter> {
         val request = HttpRequest.newBuilder()
@@ -70,7 +66,6 @@ class PaymentAccountsConfig {
                     paymentProviderHostPort,
                     token,
                     meterRegistry,
-                    eventStoreDispatcher,
                 )
             }
     }
