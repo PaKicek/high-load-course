@@ -3,7 +3,7 @@ package ru.quipy.common.utils
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Component
 import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.RejectedExecutionHandler
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -15,19 +15,11 @@ class EventStoreDispatcher {
 
         private const val ES_EXECUTOR_THREADS = 48
         private const val ES_QUEUE_CAPACITY = 4096
-        private const val DROP_LOG_EVERY = 10_000L
-        private const val FAIL_LOG_EVERY = 10_000L
+        private const val MAX_MISSING_AGGREGATE_ATTEMPTS = 25
+        private const val MISSING_AGGREGATE_RETRY_DELAY_MS = 20L
     }
 
     private val droppedTasks = AtomicLong(0)
-    private val failedTasks = AtomicLong(0)
-
-    private val rejectionHandler = RejectedExecutionHandler { _, _ ->
-        val total = droppedTasks.incrementAndGet()
-        if (total == 1L || total % DROP_LOG_EVERY == 0L) {
-            logger.warn("Event-store write dropped (executor saturated); total dropped={}", total)
-        }
-    }
 
     private val executor = ThreadPoolExecutor(
         ES_EXECUTOR_THREADS,
@@ -36,23 +28,40 @@ class EventStoreDispatcher {
         TimeUnit.SECONDS,
         LinkedBlockingQueue(ES_QUEUE_CAPACITY),
         NamedThreadFactory("payment-es-write-executor"),
-        rejectionHandler,
+        ThreadPoolExecutor.AbortPolicy(),
     )
 
     fun submit(block: () -> Unit) {
-        executor.execute {
-            try {
-                block()
-            } catch (e: Throwable) {
-                val total = failedTasks.incrementAndGet()
-                if (total == 1L || total % FAIL_LOG_EVERY == 0L) {
-                    logger.warn("Event-store write task failed (total={}): {}", total, e.message)
+        try {
+            executor.execute {
+                try {
+                    block()
+                } catch (e: Throwable) {
+                    logger.error("Event-store write task failed", e)
                 }
             }
+        } catch (e: RejectedExecutionException) {
+            val dropped = droppedTasks.incrementAndGet()
+            logger.error("Event-store write dropped (executor saturated, dropped total=$dropped)", e)
         }
     }
 
-    fun submitBestEffort(block: () -> Unit) {
-        submit(block)
+    fun submitWithRetryOnMissingAggregate(block: () -> Unit) {
+        submit {
+            var attempts = 0
+            while (true) {
+                try {
+                    block()
+                    return@submit
+                } catch (e: IllegalArgumentException) {
+                    attempts++
+                    if (attempts >= MAX_MISSING_AGGREGATE_ATTEMPTS) {
+                        logger.error("Event-store update gave up after $attempts attempts (aggregate missing?)", e)
+                        return@submit
+                    }
+                    Thread.sleep(MISSING_AGGREGATE_RETRY_DELAY_MS)
+                }
+            }
+        }
     }
 }
