@@ -54,6 +54,7 @@ class PaymentExternalServiceAdapterImpl(
         private const val RATE_LIMIT_BACKOFF_BASE_MS = 200L
         private const val RATE_LIMIT_BACKOFF_MAX_MS = 2000L
         private const val RETRY_BACKOFF_MS = 50L
+        private val RATE_LIMIT_WAIT_BUDGET = Duration.ofMillis(200)
         private const val MAX_TEMPORARY_RETRIES = 1
         private const val MAX_TIMEOUT_RETRIES = 2
         private const val CALL_TIMEOUT_FACTOR = 10.0
@@ -236,7 +237,7 @@ class PaymentExternalServiceAdapterImpl(
             return
         }
         rateWaitCounter.increment()
-        if (!rateLimiter.tick()) {
+        if (!rateLimiter.tickBlocking(RATE_LIMIT_WAIT_BUDGET)) {
             logger?.warn("[$accountName] Rate limiter saturated for payment $paymentId (attempt=$attempt), will retry")
             rateTimeoutCounter.increment()
             parallelWindow.release()
