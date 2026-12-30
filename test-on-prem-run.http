@@ -3,15 +3,15 @@
 POST http://77.234.215.138:34321/run
 Content-Type: application/json
 
-# hw-07
+# hw-10
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "branch": "hw-07",
-  "accounts": "acc-7",
-  "ratePerSecond": 5,
-  "testCount": 1000,
-  "processingTimeMillis": 6000
+  "branch": "hw-10",
+  "accounts": "acc-13",
+  "ratePerSecond": 4000,
+  "testCount": 1500000,
+  "processingTimeMillis": 1000
 }
 
 ### Stop running test to save credits

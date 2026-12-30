@@ -20,6 +20,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
+import ru.quipy.common.utils.EventStoreDispatcher
 import ru.quipy.common.utils.ratelimiter.implementation.SlidingWindowRateLimiter
 import ru.quipy.common.utils.window.OngoingWindow
 import ru.quipy.core.EventSourcingService
@@ -38,6 +39,7 @@ class PaymentExternalServiceAdapterImpl(
     private val paymentProviderHostPort: String,
     private val token: String,
     meterRegistry: MeterRegistry,
+    private val eventStoreDispatcher: EventStoreDispatcher,
 ) : PaymentExternalServiceAdapter {
     companion object {
         val logger: Logger? = LoggerFactory.getLogger(PaymentExternalServiceAdapter::class.java)
@@ -52,8 +54,10 @@ class PaymentExternalServiceAdapterImpl(
         private const val RATE_LIMIT_BACKOFF_BASE_MS = 200L
         private const val RATE_LIMIT_BACKOFF_MAX_MS = 2000L
         private const val RETRY_BACKOFF_MS = 50L
+        private val RATE_LIMIT_WAIT_BUDGET = Duration.ofMillis(200)
         private const val MAX_TEMPORARY_RETRIES = 1
-        private const val CALL_TIMEOUT_FACTOR = 2.8
+        private const val MAX_TIMEOUT_RETRIES = 2
+        private const val CALL_TIMEOUT_FACTOR = 10.0
     }
 
     private val serviceName = properties.serviceName
@@ -177,6 +181,11 @@ class PaymentExternalServiceAdapterImpl(
     override fun performPaymentAsyncFuture(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attempt: Int): CompletableFuture<Boolean> {
         val future = CompletableFuture<Boolean>()
         val transactionId = UUID.randomUUID()
+        eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+            paymentESService.update(paymentId) {
+                it.logSubmission(true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
+            }
+        }
         incomingPaymentsCounter.increment()
         logger?.debug("[{}] Submitting payment request for payment {} (attempt={})", accountName, paymentId, attempt)
         executeAttempt(paymentId, amount, deadline, attempt, transactionId, 0, null, future)
@@ -203,8 +212,10 @@ class PaymentExternalServiceAdapterImpl(
             val reason = lastReason ?: "Deadline exceeded"
             logger?.warn("[$accountName] Deadline exceeded for payment $paymentId (attempt=$attempt), reason=$reason")
             future.complete(true)
-            paymentESService.update(paymentId) {
-                it.logProcessing(false, now(), transactionId, reason = reason)
+            eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                paymentESService.update(paymentId) {
+                    it.logProcessing(false, now(), transactionId, reason = reason)
+                }
             }
             return
         }
@@ -226,8 +237,8 @@ class PaymentExternalServiceAdapterImpl(
             return
         }
         rateWaitCounter.increment()
-        if (!rateLimiter.tickBlocking(waitBudget)) {
-            logger?.warn("[$accountName] Rate limit wait timeout for payment $paymentId (attempt=$attempt), will retry")
+        if (!rateLimiter.tickBlocking(RATE_LIMIT_WAIT_BUDGET)) {
+            logger?.warn("[$accountName] Rate limiter saturated for payment $paymentId (attempt=$attempt), will retry")
             rateTimeoutCounter.increment()
             parallelWindow.release()
             scheduleRetry(RETRY_BACKOFF_MS) {
@@ -250,8 +261,18 @@ class PaymentExternalServiceAdapterImpl(
                     logger?.warn("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId, attempt=$attempt, error: ${e.message}")
                     e.message ?: "Request error"
                 }
+                if (attempt >= MAX_TIMEOUT_RETRIES) {
+                    logger?.warn("[$accountName] Timeout/IO retries exhausted for payment $paymentId (attempt=$attempt), giving up fast")
+                    future.complete(true)
+                    eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                        paymentESService.update(paymentId) {
+                            it.logProcessing(false, now(), transactionId, reason = reason)
+                        }
+                    }
+                    return
+                }
                 scheduleRetry(RETRY_BACKOFF_MS) {
-                    executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, reason, future)
+                    executeAttempt(paymentId, amount, deadline, attempt + 1, transactionId, rateLimitAttempts, reason, future)
                 }
             }
 
@@ -264,8 +285,18 @@ class PaymentExternalServiceAdapterImpl(
                         if (response.code == 408) {
                             timeoutRetryCounter.increment()
                             logger?.warn("[$accountName] Provider timeout (408) for txId: $transactionId, payment: $paymentId, attempt=$attempt. Will retry.")
+                            if (attempt >= MAX_TIMEOUT_RETRIES) {
+                                logger?.warn("[$accountName] Timeout retries exhausted (408) for payment $paymentId, giving up fast")
+                                future.complete(true)
+                                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                                    paymentESService.update(paymentId) {
+                                        it.logProcessing(false, now(), transactionId, reason = "Provider timeout")
+                                    }
+                                }
+                                return
+                            }
                             scheduleRetry(RETRY_BACKOFF_MS) {
-                                executeAttempt(paymentId, amount, deadline, attempt, transactionId, rateLimitAttempts, "Provider timeout", future)
+                                executeAttempt(paymentId, amount, deadline, attempt + 1, transactionId, rateLimitAttempts, "Provider timeout", future)
                             }
                             return
                         }
@@ -292,8 +323,10 @@ class PaymentExternalServiceAdapterImpl(
                                 body.message
                             )
                             future.complete(true)
-                            paymentESService.update(paymentId) {
-                                it.logProcessing(true, now(), transactionId, reason = body.message)
+                            eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                                paymentESService.update(paymentId) {
+                                    it.logProcessing(true, now(), transactionId, reason = body.message)
+                                }
                             }
                             return
                         }
@@ -321,15 +354,19 @@ class PaymentExternalServiceAdapterImpl(
                                 }
                                 logger?.warn("[$accountName] Temporary error from provider for txId: $transactionId, payment: $paymentId, message: $msg. Retries exhausted (attempt=$attempt). Final fail.")
                                 future.complete(true)
-                                paymentESService.update(paymentId) {
-                                    it.logProcessing(false, now(), transactionId, reason = msg)
+                                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                                    paymentESService.update(paymentId) {
+                                        it.logProcessing(false, now(), transactionId, reason = msg)
+                                    }
                                 }
                             }
                             else -> {
                                 logger?.warn("[$accountName] Payment returned false (non-retryable) for txId: $transactionId, payment: $paymentId, message: $msg")
                                 future.complete(true)
-                                paymentESService.update(paymentId) {
-                                    it.logProcessing(false, now(), transactionId, reason = msg)
+                                eventStoreDispatcher.submitWithRetryOnMissingAggregate {
+                                    paymentESService.update(paymentId) {
+                                        it.logProcessing(false, now(), transactionId, reason = msg)
+                                    }
                                 }
                             }
                         }

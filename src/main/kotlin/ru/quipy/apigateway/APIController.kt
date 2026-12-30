@@ -46,12 +46,6 @@ class APIController {
 
     @PostMapping("/orders/{orderId}/payment")
     fun payOrder(@PathVariable orderId: UUID, @RequestParam deadline: Long): ResponseEntity<PaymentSubmissionDto> {
-        val paymentId = UUID.randomUUID()
-        val order = orderRepository.findById(orderId)?.let {
-            orderRepository.save(it.copy(status = OrderStatus.PAYMENT_IN_PROGRESS))
-            it
-        } ?: throw IllegalArgumentException("No such order $orderId")
-
         if (!orderPayer.tryReserveSlot(deadline)) {
             val retryAfter = orderPayer.retryAfterMs(deadline)
             logger.warn("Rejecting payment for order $orderId with 429, Retry-After=$retryAfter")
@@ -60,6 +54,18 @@ class APIController {
                 .header("Retry-After", retryAfter.toString())
                 .build()
         }
+
+        val paymentId = UUID.randomUUID()
+        val order = try {
+            orderRepository.findById(orderId)
+        } catch (e: Exception) {
+            orderPayer.releaseReservedSlot()
+            throw e
+        } ?: run {
+            orderPayer.releaseReservedSlot()
+            throw IllegalArgumentException("No such order $orderId")
+        }
+
         val createdAt = try {
             orderPayer.processPayment(orderId, order.price, paymentId, deadline)
         } catch (_: RejectedExecutionException) {

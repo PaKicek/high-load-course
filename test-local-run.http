@@ -2,13 +2,13 @@
 POST http://localhost:1234/test/run
 Content-Type: application/json
 
-# hw-07
+# hw-10
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "ratePerSecond": 5,
-  "testCount": 1000,
-  "processingTimeMillis": 6000
+  "ratePerSecond": 4000,
+  "testCount": 1500000,
+  "processingTimeMillis": 1000
 }
 
 ### Stop running test to save time and resources

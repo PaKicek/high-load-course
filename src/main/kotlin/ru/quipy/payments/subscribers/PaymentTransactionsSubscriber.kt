@@ -12,6 +12,7 @@ import java.util.*
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import jakarta.annotation.PostConstruct
+import org.springframework.beans.factory.annotation.Value
 import ru.quipy.payments.api.domainevents.PaymentProcessedEvent
 
 @Service
@@ -20,6 +21,9 @@ class PaymentTransactionsSubscriber {
     val logger: Logger = LoggerFactory.getLogger(PaymentTransactionsSubscriber::class.java)
 
     val paymentLog: MutableMap<UUID, MutableList<PaymentLogRecord>> = ConcurrentHashMap()
+
+    @Value("\${payment.log.enabled:false}")
+    private var paymentLogEnabled: Boolean = false
 
     @Autowired
     lateinit var subscriptionsManager: AggregateSubscriptionsManager
@@ -32,16 +36,18 @@ class PaymentTransactionsSubscriber {
             retryConf = RetryConf(1, RetryFailedStrategy.SKIP_EVENT)
         ) {
             `when`(PaymentProcessedEvent::class) { event ->
-                paymentLog.computeIfAbsent(event.orderId) {
-                    CopyOnWriteArrayList()
-                }.add(
-                    PaymentLogRecord(
-                        event.processedAt,
-                        status = if (event.success) PaymentStatus.SUCCESS else PaymentStatus.FAILED,
-                        event.amount,
-                        event.paymentId,
+                if (paymentLogEnabled) {
+                    paymentLog.computeIfAbsent(event.orderId) {
+                        CopyOnWriteArrayList()
+                    }.add(
+                        PaymentLogRecord(
+                            event.processedAt,
+                            status = if (event.success) PaymentStatus.SUCCESS else PaymentStatus.FAILED,
+                            event.amount,
+                            event.paymentId,
+                        )
                     )
-                )
+                }
             }
         }
     }
